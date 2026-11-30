@@ -52,6 +52,11 @@ body.stwid-- #WorldInfo .stwid--list .stwid--controls {
 body.stwid-- #WorldInfo .stwid--list .stwid--controls .stwid--active {
   color: var(--SmartThemeQuoteColor);
 }
+body.stwid-- #WorldInfo .stwid--list .stwid--controls select.stwid--sort {
+  flex: 1 1 9rem;
+  min-width: 6.5rem;
+  max-width: 11rem;
+}
 body.stwid-- #WorldInfo .stwid--list > .stwip--container {
   flex: 0 0 auto;
   display: flex;

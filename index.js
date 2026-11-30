@@ -1,13 +1,17 @@
-import { event_types, eventSource, getRequestHeaders, saveSettingsDebounced } from '../../../../script.js';
+import { characters, chat_metadata, event_types, eventSource, getRequestHeaders, saveSettingsDebounced, this_chid } from '../../../../script.js';
 import { AutoComplete } from '../../../autocomplete/AutoComplete.js';
 import { extensionNames, extension_settings } from '../../../extensions.js';
 import { Popup, POPUP_RESULT, POPUP_TYPE } from '../../../popup.js';
 import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
 import { renderTemplateAsync } from '../../../templates.js';
 import { debounce, debounceAsync, delay, download, getSortableDelay, isTrueBoolean, uuidv4 } from '../../../utils.js';
+import { groups, selected_group } from '../../../group-chats.js';
+import { power_user } from '../../../power-user.js';
 import { createNewWorldInfo, createWorldInfoEntry, deleteWIOriginalDataValue, deleteWorldInfoEntry, getFreeWorldName, getWorldEntry, loadWorldInfo, onWorldInfoChange, saveWorldInfo, selected_world_info, setWIOriginalDataValue, world_info, world_names } from '../../../world-info.js';
 import * as worldInfoModule from '../../../world-info.js';
+import { activeLorebookNames, collectActiveLorebooks } from './src/ActiveBooks.js';
 import { Settings, SORT, SORT_DIRECTION } from './src/Settings.js';
+import { bookSearchScore, bookSortApplies, listSortOptions, sortBookNames, sortEntries as sortEntryList } from './src/Sort.js';
 import { createBookFolder, deleteBookFolder, getBookFolderId, getFolderBooks, getSortedBookFolders, getUnfiledBooks, moveBook, moveBookFolder, moveBooks, reconcileBookFolders, renameBookFolder, setBookFolderCollapsed } from './src/BookFolders.js';
 
 const NAME = new URL(import.meta.url).pathname.split('/').at(-2);
@@ -452,35 +456,126 @@ const collapseBookFolders = (worldName, collapsed)=>{
     saveSettingsDebounced();
     regroupBookEntries(worldName);
 };
-const sortEntries = (entries, sortLogic = null, sortDirection = null)=>{
-    sortLogic ??= Settings.instance.sortLogic;
-    sortDirection ??= Settings.instance.sortDirection;
-    const x = (y)=>y.data ?? y;
-    let result;
-    switch (sortLogic) {
-        case SORT.ALPHABETICAL: {
-            result = entries.toSorted((a,b)=>(x(a).comment || x(a).key.join(', ')).toLowerCase().localeCompare((x(b).comment || x(b).key.join(', ')).toLowerCase()));
-            break;
-        }
-        case SORT.PROMPT: {
-            result = entries.toSorted((a,b)=>{
-                if (x(a).position > x(b).position) return 1;
-                if (x(a).position < x(b).position) return -1;
-                if ((x(a).depth ?? Number.MAX_SAFE_INTEGER) < (x(b).depth ?? Number.MAX_SAFE_INTEGER)) return 1;
-                if ((x(a).depth ?? Number.MAX_SAFE_INTEGER) > (x(b).depth ?? Number.MAX_SAFE_INTEGER)) return -1;
-                if ((x(a).order ?? Number.MAX_SAFE_INTEGER) > (x(b).order ?? Number.MAX_SAFE_INTEGER)) return 1;
-                if ((x(a).order ?? Number.MAX_SAFE_INTEGER) < (x(b).order ?? Number.MAX_SAFE_INTEGER)) return -1;
-                return (x(a).comment ?? x(a).key.join(', ')).toLowerCase().localeCompare((x(b).comment ?? x(b).key.join(', ')).toLowerCase());
-            });
-            break;
-        }
-        default: {
-            result = [...entries];
-            break;
-        }
+/** Query in the manager's book search box. Drives the temporary Search sort. */
+let listSearchQuery = '';
+/** While a search query is set, SillyTavern switches the sort to Search until the user picks another. */
+let forceSearchSort = false;
+/** @type {HTMLSelectElement|null} */
+let sortSelect = null;
+/** @type {HTMLInputElement|null} */
+let activeFilterInput = null;
+let activeBookKey = '';
+
+const currentSortChoice = ()=>{
+    if (forceSearchSort && listSearchQuery) {
+        return { sort:SORT.SEARCH, direction:SORT_DIRECTION.ASCENDING };
     }
-    if (sortDirection == SORT_DIRECTION.DESCENDING) result.reverse();
-    return result;
+    return {
+        sort: Settings.instance.sortLogic,
+        direction: Settings.instance.sortDirection,
+    };
+};
+const sortEntries = (entries, sortLogic = null, sortDirection = null)=>{
+    const choice = currentSortChoice();
+    return sortEntryList(entries, sortLogic ?? choice.sort, sortDirection ?? choice.direction, { searchQuery:listSearchQuery });
+};
+const bookContentLength = (name)=>{
+    const entries = cache[name]?.entries;
+    if (!entries) return 0;
+    let total = 0;
+    for (const entry of Object.values(entries)) {
+        if (typeof entry?.content == 'string') total += entry.content.length;
+    }
+    return total;
+};
+const bookDisplaySortActive = ()=>bookSortApplies(currentSortChoice().sort);
+/**
+ * Lorebook names in the order the open sort should show them.
+ * Sorts with no book-level meaning keep the stored folder order.
+ * @param {string|null} folderId
+ */
+const displayedBookNames = (folderId)=>{
+    const state = Settings.instance.bookFolders;
+    const names = currentBookNames();
+    const stored = folderId ? getFolderBooks(state, names, folderId) : getUnfiledBooks(state, names);
+    const choice = currentSortChoice();
+    if (!bookSortApplies(choice.sort)) return stored;
+    return sortBookNames(stored, {
+        sortLogic: choice.sort,
+        sortDirection: choice.direction,
+        scoreOf: (name)=>choice.sort == SORT.SEARCH
+            ? bookSearchScore(name, listSearchQuery, cache[name]?.entries)
+            : bookContentLength(name),
+    });
+};
+const refreshBookDisplayOrder = ()=>{
+    if (!dom.books || !Settings.instance.bookFolders) return;
+    for (const folder of getSortedBookFolders(Settings.instance.bookFolders)) syncFolderBookNodes(folder.id);
+    syncFolderBookNodes(null);
+};
+const refreshSortedLists = ()=>{
+    for (const name of Object.keys(cache)) sortEntriesIfNeeded(name);
+    refreshBookDisplayOrder();
+};
+const renderSortOptions = ()=>{
+    if (!sortSelect) return;
+    const choice = currentSortChoice();
+    sortSelect.replaceChildren();
+    let matched = false;
+    for (const spec of listSortOptions(Boolean(listSearchQuery))) {
+        const option = document.createElement('option');
+        option.value = JSON.stringify({ sort:spec.sort, direction:spec.direction });
+        option.textContent = spec.label;
+        const selected = spec.sort == choice.sort && spec.direction == choice.direction;
+        option.selected = selected;
+        if (selected) matched = true;
+        sortSelect.append(option);
+    }
+    if (!matched) {
+        const option = document.createElement('option');
+        option.value = JSON.stringify({ sort:Settings.instance.sortLogic, direction:Settings.instance.sortDirection });
+        option.textContent = `${Settings.instance.sortLogic} ${Settings.instance.sortDirection}`;
+        option.selected = true;
+        sortSelect.append(option);
+    }
+};
+const currentCharacter = ()=>{
+    if (this_chid === undefined || this_chid === null || this_chid === '') return null;
+    return characters?.[this_chid] ?? null;
+};
+const currentGroup = ()=>{
+    if (!selected_group || !Array.isArray(groups)) return null;
+    return groups.find(group=>group?.id === selected_group) ?? null;
+};
+/**
+ * Books SillyTavern would scan for this chat: global, chat-bound, character
+ * (and enabled group members), and the persona lorebook.
+ */
+const readActiveLorebooks = ()=>collectActiveLorebooks({
+    globalBooks: Array.isArray(selected_world_info) ? selected_world_info : [],
+    chatBook: chat_metadata?.world_info ?? '',
+    personaBook: power_user?.persona_description_lorebook ?? '',
+    character: currentCharacter(),
+    characters,
+    charLore: world_info?.charLore ?? [],
+    group: currentGroup(),
+});
+const activeBookNameSet = ()=>activeLorebookNames(readActiveLorebooks());
+const applyActiveBookFilter = ()=>{
+    const on = !!activeFilterInput?.checked;
+    const names = on ? activeBookNameSet() : null;
+    const key = `${on}\n${names ? [...names].sort().join('\n') : ''}`;
+    if (key === activeBookKey) return;
+    activeBookKey = key;
+    for (const [name, world] of Object.entries(cache)) {
+        world.dom?.root?.classList.toggle('stwid--filter-active', on && !names.has(name));
+    }
+    const query = dom.books?.parentElement?.querySelector('.stwid--search')?.value ?? '';
+    dom.books?.classList.toggle('stwid--isFiltering', on || Boolean(query));
+};
+const refreshActiveBooks = ()=>{
+    activeBookKey = '';
+    applyActiveBookFilter();
 };
 
 const sortEntriesIfNeeded = (name)=>{
@@ -1145,9 +1240,7 @@ const setBookFolderCount = (folderId)=>{
 const syncFolderBookNodes = (folderId)=>{
     const shell = bookFolderShells.get(folderId || UNFILED_BOOK_FOLDER_KEY);
     if (!shell) return false;
-    const state = Settings.instance.bookFolders;
-    const names = currentBookNames();
-    const group = folderId ? getFolderBooks(state, names, folderId) : getUnfiledBooks(state, names);
+    const group = displayedBookNames(folderId);
     let cursor = shell.body.firstChild;
     for (const bookName of group) {
         const root = cache[bookName]?.dom?.root;
@@ -1163,10 +1256,9 @@ const syncFolderBookNodes = (folderId)=>{
 };
 const bookListOrder = ()=>{
     const state = Settings.instance.bookFolders;
-    const names = currentBookNames();
     const ordered = [];
-    for (const folder of getSortedBookFolders(state)) ordered.push(...getFolderBooks(state, names, folder.id));
-    ordered.push(...getUnfiledBooks(state, names));
+    for (const folder of getSortedBookFolders(state)) ordered.push(...displayedBookNames(folder.id));
+    ordered.push(...displayedBookNames(null));
     return ordered;
 };
 const paintBookSelection = (bookName)=>{
@@ -1238,7 +1330,7 @@ const layoutBookFolders = ()=>{
         shell.label.textContent = folder.name;
         shell.root.classList.toggle('stwid--bookFolderCollapsed', folder.collapsed === true);
         shell.header.title = folder.collapsed ? 'Expand folder' : 'Collapse folder';
-        const books = getFolderBooks(state, names, folder.id).map(name=>cache[name]?.dom?.root).filter(Boolean);
+        const books = displayedBookNames(folder.id).map(name=>cache[name]?.dom?.root).filter(Boolean);
         shell.count.textContent = String(books.length);
         shell.body.replaceChildren(...books);
         if (shell.up) shell.up.disabled = folders[0]?.id == folder.id;
@@ -1251,7 +1343,7 @@ const layoutBookFolders = ()=>{
         bookFolderShells.delete(id);
     }
     const unfiled = ensureBookFolderShell(UNFILED_BOOK_FOLDER_KEY);
-    const unfiledBooks = getUnfiledBooks(state, names).map(name=>cache[name]?.dom?.root).filter(Boolean);
+    const unfiledBooks = displayedBookNames(null).map(name=>cache[name]?.dom?.root).filter(Boolean);
     unfiled.count.textContent = String(unfiledBooks.length);
     unfiled.body.replaceChildren(...unfiledBooks);
     fragment.append(unfiled.root);
@@ -1569,8 +1661,16 @@ const bindBookFolderDrag = ()=>{
         if (hit.bookName && movingSet.has(hit.bookName)) return;
         const names = currentBookNames();
         const state = Settings.instance.bookFolders;
+        // A title, token, or search sort owns the order inside a folder. Dragging
+        // within that folder would be undone on the next paint, so only a move
+        // into a different folder is kept, and it is appended rather than inserted
+        // at a stored index that no longer matches the screen.
+        if (bookDisplaySortActive()) {
+            const allInTarget = moving.every(bookName=>getBookFolderId(state, bookName) === folderId);
+            if (allInTarget) return;
+        }
         let beforeBookName = null;
-        if (hit.bookName && names.includes(hit.bookName)) {
+        if (!bookDisplaySortActive() && hit.bookName && names.includes(hit.bookName)) {
             const stationary = (folderId ? getFolderBooks(state, names, folderId) : getUnfiledBooks(state, names)).filter(bookName=>!movingSet.has(bookName));
             if (hit.placeBefore) beforeBookName = hit.bookName;
             else {
@@ -1600,6 +1700,7 @@ const updateSettingsChange = ()=>{
             world.dom.active.checked = active;
         }
     }
+    refreshActiveBooks();
 };
 /** Books added to or removed from SillyTavern (create, duplicate, rename, delete, import). */
 const reconcileBookList = async()=>{
@@ -1622,6 +1723,7 @@ const reconcileBookList = async()=>{
         await renderBook(name, before ? cache[before].dom.root : null);
     }
     layoutBookFolders();
+    refreshActiveBooks();
 };
 /**
  * Copy a book saved from some other object (a loadWorldInfo copy, SillyTavern's own
@@ -1656,7 +1758,7 @@ const mergeIntoLiveBook = (name, data)=>{
     }
 };
 /** Entry fields that sortEntries and the entry-folder grouping read. */
-const SORT_FIELDS = new Set(['comment', 'key', 'position', 'depth', 'order', 'extensions']);
+const SORT_FIELDS = new Set(['comment', 'key', 'position', 'depth', 'order', 'extensions', 'content', 'probability', 'disable', 'constant', 'displayIndex']);
 const applyWIChange = async(name = null, data = null, eventRevision = null)=>{
     console.log('[STWID]', '[UPDATE-WI]', name, data);
     const isLive = isLiveBook(name, data);
@@ -1821,6 +1923,23 @@ eventSource.on(event_types.WORLDINFO_UPDATED, (name, data)=>{
     queueWIChange(name, data);
 });
 eventSource.on(event_types.WORLDINFO_SETTINGS_UPDATED, ()=>updateSettingsChange());
+// The Active filter follows every lorebook SillyTavern would scan, so it has to
+// notice chat, character, group, and persona changes, not only the global checkbox.
+const refreshActiveOn = (type)=>{
+    if (!type) return;
+    eventSource.on(type, ()=>applyActiveBookFilter());
+};
+refreshActiveOn(event_types.CHAT_CHANGED);
+refreshActiveOn(event_types.SETTINGS_UPDATED);
+refreshActiveOn(event_types.PERSONA_CHANGED);
+refreshActiveOn(event_types.PERSONA_UPDATED);
+refreshActiveOn(event_types.CHARACTER_EDITED);
+refreshActiveOn(event_types.GROUP_UPDATED);
+refreshActiveOn(event_types.GROUP_MEMBER_DRAFTED);
+refreshActiveOn(event_types.GROUP_WRAPPER_FINISHED);
+// Assigning a chat lorebook writes chat_metadata and does not emit an event.
+// The select's change reaches document after that write.
+document.addEventListener('change', ()=>applyActiveBookFilter());
 
 
 export const jumpToEntry = async(name, uid)=>{
@@ -2538,6 +2657,7 @@ const loadList = async()=>{
         await renderBook(name);
     }
     layoutBookFolders();
+    refreshActiveBooks();
 };
 const loadListDebounced = debounceAsync(()=>loadList());
 
@@ -2691,7 +2811,7 @@ const addDrawer = ()=>{
                         dom.order.toggle = order;
                         order.classList.add('menu_button');
                         order.classList.add('fa-solid', 'fa-fw', 'fa-arrow-down-wide-short');
-                        order.title = 'Order Helper\n---\nUse drag and drop to help assign an "Order" value to entries of all active books.';
+                        order.title = 'Order Helper\n---\nUse drag and drop to help assign an "Order" value to entries of every lorebook active for this chat.';
                         order.addEventListener('click', ()=>{
                             dom.editor.innerHTML = '';
                             const is = order.classList.toggle('stwid--active');
@@ -2705,9 +2825,10 @@ const addDrawer = ()=>{
                                 }
                             }
                             if (is) {
+                                const activeNames = activeBookNameSet();
                                 const entries = sortEntries(
                                     Object.entries(cache)
-                                        .filter(([name,data])=>selected_world_info.includes(name))
+                                        .filter(([name])=>activeNames.has(name))
                                         .map(([name,data])=>Object.values(data.entries).map(it=>({ book:name,data:it })))
                                         .flat(),
                                     SORT.PROMPT,
@@ -3130,30 +3251,24 @@ const addDrawer = ()=>{
                         controls.append(order);
                     }
                     const sortSel = document.createElement('select'); {
+                        sortSelect = sortSel;
                         sortSel.classList.add('text_pole');
+                        sortSel.classList.add('stwid--sort');
+                        sortSel.title = 'Sort entries the way the World Info editor does. Title A-Z, tokens, and search also sort lorebooks.';
                         sortSel.addEventListener('change', ()=>{
                             const value = JSON.parse(sortSel.value);
-                            Settings.instance.sortLogic = value.sort;
-                            Settings.instance.sortDirection = value.direction;
-                            for (const name of Object.keys(cache)) {
-                                sortEntriesIfNeeded(name);
+                            if (value.sort == SORT.SEARCH) {
+                                forceSearchSort = true;
+                            } else {
+                                forceSearchSort = false;
+                                Settings.instance.sortLogic = value.sort;
+                                Settings.instance.sortDirection = value.direction;
+                                Settings.instance.save();
                             }
-                            Settings.instance.save();
+                            renderSortOptions();
+                            refreshSortedLists();
                         });
-                        const opts = [
-                            ['Title ↗', SORT.ALPHABETICAL, SORT_DIRECTION.ASCENDING],
-                            ['Title ↘', SORT.ALPHABETICAL, SORT_DIRECTION.DESCENDING],
-                            ['Prompt ↗', SORT.PROMPT, SORT_DIRECTION.ASCENDING],
-                            ['Prompt ↘', SORT.PROMPT, SORT_DIRECTION.DESCENDING],
-                        ];
-                        for (const [label, sort, direction] of opts) {
-                            const opt = document.createElement('option'); {
-                                opt.value = JSON.stringify({ sort, direction });
-                                opt.textContent = label;
-                                opt.selected = sort == Settings.instance.sortLogic && direction == Settings.instance.sortDirection;
-                                sortSel.append(opt);
-                            }
-                        }
+                        renderSortOptions();
                         controls.append(sortSel);
                     }
                     list.append(controls);
@@ -3168,20 +3283,27 @@ const addDrawer = ()=>{
                         search.placeholder = 'Search books';
                         search.addEventListener('input', async()=>{
                             const token = ++searchToken;
-                            const query = search.value.toLowerCase();
+                            const query = search.value;
                             if (query.length && searchEntriesInput.checked) {
                                 await ensureAllBooksLoaded();
                                 if (token != searchToken) return;
                             }
+                            const sortBefore = currentSortChoice().sort;
+                            const previousQuery = listSearchQuery;
+                            listSearchQuery = query;
+                            if (query && !previousQuery) forceSearchSort = true;
+                            if (!query) forceSearchSort = false;
+                            renderSortOptions();
+                            const folded = query.toLowerCase();
                             for (const b of Object.keys(cache)) {
-                                if (query.length) {
-                                    const bookMatch = b.toLowerCase().includes(query);
-                                    const entryMatch = searchEntriesInput.checked && Object.values(cache[b].entries).find(e=>String(e.comment ?? '').toLowerCase().includes(query));
+                                if (folded.length) {
+                                    const bookMatch = b.toLowerCase().includes(folded);
+                                    const entryMatch = searchEntriesInput.checked && Object.values(cache[b].entries).find(e=>String(e.comment ?? '').toLowerCase().includes(folded));
                                     if (bookMatch || entryMatch) {
                                         cache[b].dom.root.classList.remove('stwid--filter-query');
                                         if (searchEntriesInput.checked) {
                                             for (const e of Object.values(cache[b].entries)) {
-                                                if (bookMatch || String(e.comment ?? '').toLowerCase().includes(query)) {
+                                                if (bookMatch || String(e.comment ?? '').toLowerCase().includes(folded)) {
                                                     cache[b].dom.entry[e.uid].root.classList.remove('stwid--filter-query');
                                                 } else {
                                                     cache[b].dom.entry[e.uid].root.classList.add('stwid--filter-query');
@@ -3198,7 +3320,9 @@ const addDrawer = ()=>{
                                     }
                                 }
                             }
-                            dom.books?.classList.toggle('stwid--isFiltering', Boolean(query) || Boolean(filter.querySelector('.stwid--filterActive input')?.checked));
+                            dom.books?.classList.toggle('stwid--isFiltering', Boolean(folded) || Boolean(activeFilterInput?.checked));
+                            const sortAfter = currentSortChoice().sort;
+                            if (sortBefore == SORT.SEARCH || sortAfter == SORT.SEARCH) refreshSortedLists();
                         });
                         filter.append(search);
                     }
@@ -3218,22 +3342,13 @@ const addDrawer = ()=>{
                     }
                     const filterActive = document.createElement('label'); {
                         filterActive.classList.add('stwid--filterActive');
-                        filterActive.title = 'Only show globally active books';
+                        filterActive.title = 'Only show lorebooks active for this chat: globally selected, chat-bound, the character\'s primary and extra books, enabled group members, and the persona lorebook';
                         const inp = document.createElement('input'); {
+                            activeFilterInput = inp;
                             inp.type = 'checkbox';
-                            inp.addEventListener('click', ()=>{
-                                for (const b of Object.keys(cache)) {
-                                    if (inp.checked) {
-                                        if (selected_world_info.includes(b)) {
-                                            cache[b].dom.root.classList.remove('stwid--filter-active');
-                                        } else {
-                                            cache[b].dom.root.classList.add('stwid--filter-active');
-                                        }
-                                    } else {
-                                        cache[b].dom.root.classList.remove('stwid--filter-active');
-                                    }
-                                }
-                                dom.books?.classList.toggle('stwid--isFiltering', Boolean(filter.querySelector('.stwid--search')?.value) || inp.checked);
+                            inp.addEventListener('change', ()=>{
+                                activeBookKey = '';
+                                applyActiveBookFilter();
                             });
                             filterActive.append(inp);
                         }
