@@ -1,24 +1,9 @@
 import { saveSettingsDebounced } from '../../../../../script.js';
 import { extension_settings } from '../../../../extensions.js';
 import { normalizeBookFolderState, serializeBookFolderState } from './BookFolders.js';
+import { SORT, SORT_DIRECTION } from './Sort.js';
 
-
-/** @readonly */
-/** @enum {string} */
-export const SORT = {
-    /** Alphabetical by entry comment (title/memo) */
-    ALPHABETICAL: 'alphabetical',
-    /** According to prompt depth (position-depth-order) */
-    PROMPT: 'prompt',
-};
-/** @readonly */
-/** @enum {string} */
-export const SORT_DIRECTION = {
-    /** Alphabetical by entry comment (title/memo) */
-    ASCENDING: 'ascending',
-    /** According to prompt depth (position-depth-order) */
-    DESCENDING: 'descending',
-};
+export { SORT, SORT_DIRECTION };
 
 export class Settings {
     /**@type {Settings} */
