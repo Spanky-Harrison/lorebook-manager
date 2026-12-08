@@ -13,6 +13,7 @@ import { activeLorebookNames, collectActiveLorebooks } from './src/ActiveBooks.j
 import { Settings, SORT, SORT_DIRECTION } from './src/Settings.js';
 import { bookSearchScore, bookSortApplies, listSortOptions, sortBookNames, sortEntries as sortEntryList } from './src/Sort.js';
 import { createBookFolder, deleteBookFolder, getBookFolderId, getFolderBooks, getSortedBookFolders, getUnfiledBooks, moveBook, moveBookFolder, moveBooks, reconcileBookFolders, renameBookFolder, setBookFolderCollapsed } from './src/BookFolders.js';
+import { countFolderEntries, formatFolderCount, folderCountTitle } from './src/FolderCounts.js';
 
 const NAME = new URL(import.meta.url).pathname.split('/').at(-2);
 const DISPLAY_NAME = 'Lorebook Manager';
@@ -773,6 +774,39 @@ const transferEntryToBook = async(srcName, uid, dstName, isCopy = false)=>{
     toastr.success(`${isCopy ? 'Copied' : 'Transferred'} WI Entry`, DISPLAY_NAME);
     return true;
 };
+const paintFolderCount = (badge, entries)=>{
+    const counts = countFolderEntries(entries);
+    const text = formatFolderCount(counts);
+    const title = folderCountTitle(counts);
+    if (badge.textContent !== text) badge.textContent = text;
+    if (badge.title !== title) badge.title = title;
+};
+/**
+ * Repaint badges without rebuilding the list. `groups` is the same Map
+ * regroup just built, so the enabled count and the total stay on one set.
+ */
+const refreshFolderCountBadges = (world, groups)=>{
+    for (const [folderName, groupEntries] of groups) {
+        const badge = world.dom.folder?.[folderName]?.count;
+        if (badge) paintFolderCount(badge, groupEntries);
+    }
+};
+/**
+ * The enable toggle flips the row icon before the save comes back. Recount
+ * that folder's entries (the same `getEntryFolder` grouping the badge uses)
+ * so the pill updates with the icon.
+ */
+const refreshFolderBadge = (worldName, entry)=>{
+    const world = cache[worldName];
+    const folderName = getEntryFolder(entry, worldName) || UNCATEGORIZED_KEY;
+    const badge = world?.dom?.folder?.[folderName]?.count;
+    if (!badge || !world?.entries) return;
+    const entries = [];
+    for (const candidate of Object.values(world.entries)) {
+        if ((getEntryFolder(candidate, worldName) || UNCATEGORIZED_KEY) == folderName) entries.push(candidate);
+    }
+    paintFolderCount(badge, entries);
+};
 const showWorldInfoPresetTransferPopup = async(srcName, uid, transferBtn)=>{
     let sel;
     let isCopy = false;
@@ -843,7 +877,7 @@ const showWorldInfoPresetTransferPopup = async(srcName, uid, transferBtn)=>{
     const dstName = sel.selectedOptions[0].textContent;
     await transferEntryToBook(srcName, uid, dstName, isCopy);
 };
-const createFolderHeader = (worldName, folderName, count)=>{
+const createFolderHeader = (worldName, folderName, entries)=>{
     const state = getWorldFolderState(worldName);
     const isUncategorized = folderName == UNCATEGORIZED_KEY;
     const collapsed = Boolean(state.collapsed[folderName]);
@@ -867,7 +901,7 @@ const createFolderHeader = (worldName, folderName, count)=>{
     }
     const badge = document.createElement('span'); {
         badge.classList.add('stwid--folderCount');
-        badge.textContent = String(count);
+        paintFolderCount(badge, entries);
         header.append(badge);
     }
     if (!isUncategorized) {
@@ -959,17 +993,25 @@ const regroupBookEntries = (name, { skipIfUnchanged = false, changedUids = [] } 
         groups.set(UNCATEGORIZED_KEY, uncategorized);
     }
     // Re-appending every row of a 1,500-entry book costs most of a second, so a save that
-    // does not move anything (most title edits) should not pay for it.
+    // does not move anything (most title edits) should not pay for it. An enable toggle
+    // is one of those saves: the layout key ignores `disable`, so the badges still have
+    // to be repainted or the enabled count stays stale.
     const layout = [...groups].map(([folderName, groupEntries])=>[
         folderName,
         Boolean(state.collapsed[folderName]),
         groupEntries.map(entry=>String(entry.uid)),
     ]);
     const layoutKey = JSON.stringify(layout);
-    if (skipIfUnchanged && layoutKey === world.layoutKey) return;
+    if (skipIfUnchanged && layoutKey === world.layoutKey) {
+        refreshFolderCountBadges(world, groups);
+        return;
+    }
     if (skipIfUnchanged && changedUids.length == 1 && world.layout && moveOneEntryRow(world, world.layout, layout, String(changedUids[0]))) {
         world.layout = layout;
         world.layoutKey = layoutKey;
+        // Priority sort moves a toggled entry inside its folder, which takes this
+        // path and would otherwise leave the old enabled count on the header.
+        refreshFolderCountBadges(world, groups);
         return;
     }
     world.layout = layout;
@@ -982,7 +1024,7 @@ const regroupBookEntries = (name, { skipIfUnchanged = false, changedUids = [] } 
     });
     const fragment = document.createDocumentFragment();
     for (const [folderName, groupEntries] of groups) {
-        fragment.append(createFolderHeader(name, folderName, groupEntries.length));
+        fragment.append(createFolderHeader(name, folderName, groupEntries));
         fragment.append(createFolderDropZone(name, folderName));
         const collapsed = Boolean(state.collapsed[folderName]);
         for (const entry of groupEntries) {
@@ -1070,12 +1112,16 @@ const manageFolders = async(worldName)=>{
     const data = await loadWorldInfo(worldName);
     if (!data?.entries) return;
     const folders = getFolderNames(worldName, data);
-    const counts = new Map(folders.map(folder=>[folder, 0]));
-    let uncategorizedCount = 0;
+    const grouped = new Map(folders.map(folderName=>[folderName, []]));
+    const uncategorized = [];
     for (const entry of Object.values(data.entries)) {
         const folderName = getEntryFolder(entry, worldName);
-        if (folderName) counts.set(folderName, (counts.get(folderName) ?? 0) + 1);
-        else uncategorizedCount++;
+        if (folderName) {
+            if (!grouped.has(folderName)) grouped.set(folderName, []);
+            grouped.get(folderName).push(entry);
+        } else {
+            uncategorized.push(entry);
+        }
     }
     const wrapper = document.createElement('div');
     wrapper.classList.add('stwid--folderManage');
@@ -1096,7 +1142,7 @@ const manageFolders = async(worldName)=>{
         }
         const count = document.createElement('span'); {
             count.classList.add('stwid--folderManageCount');
-            count.textContent = String(counts.get(folderName) ?? 0);
+            paintFolderCount(count, grouped.get(folderName) ?? []);
             row.append(count);
         }
         const up = createManageFolderButton('fa-arrow-up', 'Move up'); {
@@ -1144,7 +1190,7 @@ const manageFolders = async(worldName)=>{
         }
         wrapper.append(row);
     });
-    if (uncategorizedCount) {
+    if (uncategorized.length) {
         const row = document.createElement('div');
         row.classList.add('stwid--folderManageRow');
         row.classList.add('stwid--folderManageMuted');
@@ -1153,7 +1199,7 @@ const manageFolders = async(worldName)=>{
         label.textContent = 'Uncategorized';
         const count = document.createElement('span');
         count.classList.add('stwid--folderManageCount');
-        count.textContent = String(uncategorizedCount);
+        paintFolderCount(count, uncategorized);
         row.append(label, count);
         wrapper.append(row);
     }
@@ -2536,6 +2582,7 @@ const renderEntry = async(e, name, before = null)=>{
                     const dis = isEnabled.classList.toggle('fa-toggle-off');
                     isEnabled.classList.toggle('fa-toggle-on');
                     cache[name].entries[e.uid].disable = dis;
+                    refreshFolderBadge(name, cache[name].entries[e.uid]);
                     await saveManagedWorldInfo(name, getLiveBook(name), true);
                 });
                 status.append(isEnabled);
@@ -3117,6 +3164,7 @@ const addDrawer = ()=>{
                                                                     cache[e.book].dom.entry[e.data.uid].isEnabled.classList.toggle('fa-toggle-off');
                                                                     cache[e.book].dom.entry[e.data.uid].isEnabled.classList.toggle('fa-toggle-on');
                                                                     cache[e.book].entries[e.data.uid].disable = dis;
+                                                                    refreshFolderBadge(e.book, cache[e.book].entries[e.data.uid]);
                                                                     await saveManagedWorldInfo(e.book, getLiveBook(e.book), true);
                                                                 });
                                                                 active.append(isEnabled);

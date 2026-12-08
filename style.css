@@ -222,7 +222,7 @@ body.stwid-- #WorldInfo .stwid--list .stwid--books .stwid--book .stwid--folderHe
 }
 body.stwid-- #WorldInfo .stwid--list .stwid--books .stwid--book .stwid--folderHeader .stwid--folderCount {
   flex: 0 0 auto;
-  min-width: 1.35em;
+  min-width: 3.6em;
   padding: 0 0.4em;
   border-radius: 999px;
   background-color: var(--SmartThemeQuoteColor);
@@ -230,6 +230,7 @@ body.stwid-- #WorldInfo .stwid--list .stwid--books .stwid--book .stwid--folderHe
   font-size: calc(var(--mainFontSize) * 0.75);
   font-weight: 700;
   text-align: center;
+  white-space: nowrap;
 }
 body.stwid-- #WorldInfo .stwid--list .stwid--books .stwid--book .stwid--entry {
   display: flex;
@@ -698,7 +699,7 @@ dialog.popup:has(.stwid--folderManage) .popup-content {
   white-space: nowrap;
 }
 .stwid--folderManageCount {
-  min-width: 20px;
+  min-width: 3.6em;
   padding: 0 5px;
   border-radius: 999px;
   background-color: var(--SmartThemeQuoteColor);
@@ -706,6 +707,7 @@ dialog.popup:has(.stwid--folderManage) .popup-content {
   font-size: calc(var(--mainFontSize) * 0.75);
   font-weight: 700;
   text-align: center;
+  white-space: nowrap;
 }
 .stwid--folderManageButton {
   display: inline-flex;
